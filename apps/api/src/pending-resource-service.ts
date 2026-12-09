@@ -290,7 +290,15 @@ const readBoundedBody = async (body: ReadableStream<Uint8Array>, limit: number) 
       length += value.byteLength;
     }
   } finally {
-    reader.releaseLock();
+    // Bun 1.3.x throws TypeError from releaseLock() after it has eagerly
+    // buffered a native stream: the fast path has no $resume
+    // (oven-sh/bun#28952). The bytes are already copied and this reader is
+    // not reused, so that cleanup error must not fail the upload.
+    try {
+      reader.releaseLock();
+    } catch (error) {
+      if (!(error instanceof TypeError)) throw error;
+    }
   }
   return { bytes, length };
 };

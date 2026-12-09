@@ -134,6 +134,30 @@ const pausedBody = (bytes) => {
   return { stream, release };
 };
 
+/**
+ * A body that reads successfully, then throws from releaseLock().
+ * Bun 1.3.x does this on an eagerly buffered native stream (oven-sh/bun#28952).
+ */
+const releaseLockThrowingBody = (bytes) => {
+  const stream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new Uint8Array(bytes));
+      controller.close();
+    },
+  });
+  const getReader = stream.getReader.bind(stream);
+  stream.getReader = (...args) => {
+    const reader = getReader(...args);
+    const releaseLock = reader.releaseLock.bind(reader);
+    reader.releaseLock = () => {
+      releaseLock();
+      throw new TypeError("undefined is not a function");
+    };
+    return reader;
+  };
+  return stream;
+};
+
 const errorText = (result) => result.content?.map((item) => item.text).join("\n") ?? "";
 const fileExists = (path) => stat(path).then(() => true, () => false);
 
@@ -329,6 +353,22 @@ describe("pending resource uploads", () => {
 });
 
 describe("pending resource upload requests", () => {
+  test("stores the file when releasing the request body lock throws", async () => {
+    const { fetchApp, issue } = await createInstance();
+    const ticket = await issue();
+    const response = await fetchApp(ticket.uploadUrl, {
+      method: "PUT",
+      headers: { ...ticket.headers, "Content-Length": String(PNG.byteLength) },
+      body: releaseLockThrowingBody(PNG),
+      duplex: "half",
+    });
+    expect(response.status).toBe(201);
+    const uploaded = await response.json();
+    const blob = await fetchApp(uploaded.url, { headers: { Authorization: `Bearer ${MCP_TOKEN}` } });
+    expect(blob.status).toBe(200);
+    expect(Buffer.from(await blob.arrayBuffer()).equals(PNG)).toBe(true);
+  });
+
   test("rejects an upload whose URL expires while the body is being sent", async () => {
     const { sqlite, fetchApp, issue, count } = await createInstance();
     const ticket = await issue();
